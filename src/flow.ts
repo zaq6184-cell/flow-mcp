@@ -1315,8 +1315,41 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{ 
 
 const EDIT_TIMEOUT_MS = 10 * 60_000;
 
+// Only call after edit progress has finished without an error. Flow may keep the source title/handle
+// for the edited version, so ordinary generation's strictly-new-id check cannot recover it.
+export async function waitForEditedMedia(page: Page, before: string[], sourceId: string, timeoutMs = 90_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let previous = "";
+  while (Date.now() < deadline) {
+    await pause(page, 2000);
+    const fresh = await freshMedia(page, before, "video");
+    const candidates = fresh.length ? fresh : await freshMedia(page, before.filter((id) => id !== sourceId), "video");
+    const result = candidates[0];
+    if (result && result === previous) return result;
+    previous = result ?? "";
+  }
+  throw new Error("The edit finished, but its video could not be located. Do not regenerate: check Flow and recover it with flow_download.");
+}
+
+export async function waitForEditCompletion(page: Page, job: Job, prompt: string, timeoutMs = EDIT_TIMEOUT_MS): Promise<void> {
+  const started = Date.now();
+  let seenProgress = false;
+  for (;;) {
+    await pause(page, 3000);
+    const text = await page.locator("main").first().innerText();
+    const pct = text.match(/(\d+)%/)?.[0];
+    job.progress = pct;
+    const failure = text.split("\n").find((l) => FAILURE_TEXT.test(l) && !l.includes(prompt));
+    // A failure can replace the percentage; check it before treating disappearance as completion.
+    if (!pct && failure && (seenProgress || Date.now() - started > 15_000)) throw new Error(`Flow reported a failed edit: ${failure.slice(0, 300)}`);
+    if (pct) seenProgress = true;
+    else if (seenProgress) return;
+    if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for Flow to finish the edit. Do not resubmit until its outcome is checked.");
+  }
+}
+
 // Video-to-video edit in Flow's edit view ("make it sunset", "remove the cup"). Flow shows no quote here, so the
-// cost is measured from the balance instead (a 4 s Omni clip cost 20 credits). The result is a new tile.
+// cost is measured from the balance instead. The result may retain the source tile's title/handle.
 export async function runEdit(job: Job): Promise<string[]> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
@@ -1348,40 +1381,29 @@ export async function runEdit(job: Job): Promise<string[]> {
   await pause(page, 600);
   const start = page.getByRole("button", { name: "Start generation" });
   if (!(await start.isEnabled())) throw new Error("Flow did not accept the edit prompt (Start generation stayed disabled).");
-  await start.click();
-
-  // Progress shows as "NN% <prompt>" inside the edit view and disappears when the edit is ready.
-  const deadline = Date.now() + EDIT_TIMEOUT_MS;
-  let seenProgress = false;
-  for (;;) {
-    await pause(page, 3000);
-    const text = await page.locator("main").first().innerText();
-    const pct = text.match(/(\d+)%/)?.[0];
-    job.progress = pct;
-    if (pct) seenProgress = true;
-    else if (seenProgress) break;
-    const failure = text.split("\n").find((l) => FAILURE_TEXT.test(l) && !l.includes(prompt));
-    if (!pct && failure && Date.now() > deadline - EDIT_TIMEOUT_MS + 15_000) throw new Error(`Flow reported a failed edit: ${failure.slice(0, 300)}`);
-    if (Date.now() > deadline) throw new Error("Timed out waiting for Flow to finish the edit.");
+  try {
+    await start.click();
+    await waitForEditCompletion(page, job, prompt);
+    job.progress = "Saving edited video";
+    await page.getByRole("button", { name: "Back button to go to previous page" }).click();
+    await pause(page, 2500);
+    await ensureProjectGrid(page);
+    const result = await waitForEditedMedia(page, before, found.id ?? `title:${found.name}`);
+    mkdirSync(s.output_dir, { recursive: true });
+    return await downloadMedia(page, result, join(s.output_dir, s.file_stem), s.download_quality);
+  } finally {
+    job.progress = undefined;
+    // A paid edit can succeed even if detection or downloading fails. Preserve the charge on that job.
+    const after = await readCredits(page).catch(() => undefined);
+    if (balance !== undefined && after !== undefined) job.credits = balance - after;
   }
-  job.progress = undefined;
-
-  await page.getByRole("button", { name: "Back button to go to previous page" }).click();
-  await pause(page, 2500);
-  await ensureProjectGrid(page);
-  const fresh = await waitForNewMedia(page, before, 1, 90_000, undefined, "video");
-  mkdirSync(s.output_dir, { recursive: true });
-  const saved = await downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
-  const after = await readCredits(page).catch(() => undefined);
-  if (balance !== undefined && after !== undefined) job.credits = balance - after;
-  return saved;
 }
 
 // The agent session panel hides the composer, so a toggle attempted underneath it does nothing at all. Leaving agent
 // mode on then breaks the NEXT job, which expects the plain composer - a free character build failed that way. So this
 // confirms the toggle actually landed rather than assuming the click worked.
 async function setAgentMode(page: Page, on: boolean): Promise<void> {
-  const agent = page.getByRole("button", { name: "Agent", exact: true });
+  const agent = page.getByRole("button", { name: /^(Flow )?Agent$/ });
   // Playwright says why a click did not land ("<div ...> intercepts pointer events", "element is not visible"); keep
   // that, so a failure names what was in the way instead of guessing.
   let why = "";
