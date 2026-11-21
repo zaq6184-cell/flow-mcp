@@ -19,6 +19,8 @@ export interface SceneParams {
   reference_from?: string;
   edit_asset?: string;
   agent_scenes?: string[];
+  // A look shared by every agent scene, sent once with the batch instead of inside each scene.
+  agent_style?: string;
   // The scene number each agent scene is saved as. A retry of scenes 7 and 12 keeps scene-07 and scene-12; without it
   // the numbers run on from file_stem.
   agent_numbers?: number[];

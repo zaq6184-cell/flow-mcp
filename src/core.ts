@@ -293,6 +293,13 @@ export const shapes = {
   agent: {
     project: z.string().min(1).describe("Folder name for the downloaded images."),
     scenes: z.array(z.string().min(1)).min(1).max(50).describe("One image description per scene, in order."),
+    style: z
+      .string()
+      .max(1500)
+      .optional()
+      .describe(
+        "A look shared by every scene (medium, lighting, palette, lens). Give it here once instead of repeating it in each scene: the agent applies it to all of them, and images are matched back to their scenes on each scene's own words.",
+      ),
     aspect_ratio: z.enum(["16:9", "9:16", "1:1", "4:3", "3:4"]).default("16:9"),
     download_quality: z.enum(["original", "upscaled"]).optional(),
     references: z
@@ -688,7 +695,7 @@ export class LocalCore implements Core {
     return `${prefix}-${String(Math.max(0, ...onDisk, ...queued) + 1).padStart(2, "0")}`;
   }
 
-  async agent({ project, scenes, aspect_ratio, download_quality, references, scene_references }: Args<"agent">) {
+  async agent({ project, scenes, style, aspect_ratio, download_quality, references, scene_references }: Args<"agent">) {
     const output_dir = projectDir(project);
     if (scene_references && scene_references.length !== scenes.length) {
       throw new Error(`scene_references has ${scene_references.length} entries for ${scenes.length} scenes; give one list per scene (empty for none).`);
@@ -708,6 +715,7 @@ export class LocalCore implements Core {
       aspect_ratio,
       download_quality,
       agent_scenes: scenes,
+      agent_style: style?.trim() || undefined,
       output_dir,
       file_stem: this.nextStem(output_dir, "scene"),
     });

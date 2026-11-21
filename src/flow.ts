@@ -60,20 +60,18 @@ async function clearBackdrops(page: Page): Promise<void> {
   }
 }
 
-// The agent's own image model, set to the newest Nano Banana like single images. Best effort: a batch never fails over it.
+// The agent's own image model, set to the newest Nano Banana like single images (Lite and Pro are skipped). Since
+// 2026-11 it is a list of radio labels on the agent's "Image defaults" page, not a menu. Best effort: a batch never
+// fails over it.
 async function pickAgentImageModel(page: Page): Promise<void> {
-  const button = page.locator("flow-agent-panel").getByRole("button", { name: "Image generation default model" });
-  if (!(await button.isVisible().catch(() => false))) return;
-  await button.click({ timeout: 5000 }).catch(() => {});
-  const items = page.getByRole("menuitem");
-  if (!(await items.first().isVisible().catch(() => false))) await items.first().waitFor({ state: "visible", timeout: 4000 }).catch(() => {});
-  const names = (await items.allInnerTexts().catch(() => [] as string[])).map((t) => t.replace(/\s+/g, " ").trim());
+  const options = page.locator("flow-agent-panel label.radio-option").filter({ hasText: /nano banana/i });
+  const names = (await options.allInnerTexts().catch(() => [] as string[])).map((t) => t.replace(/radio_button_\w+/g, "").replace(/\s+/g, " ").trim());
   const index = newestNanoBanana(names);
-  const shown = (await button.innerText().catch(() => "")).replace(/\s+/g, " ");
-  if (index >= 0 && !shown.includes(names[index])) await items.nth(index).click({ timeout: 4000 }).catch(() => {});
-  else await page.keyboard.press("Escape");
+  if (index < 0) return;
+  const option = options.nth(index);
+  if (/radio-option-selected/.test((await option.getAttribute("class").catch(() => "")) ?? "")) return;
+  await option.click({ timeout: 4000 }).catch(() => {});
   await pause(page, 400);
-  await clearBackdrops(page);
 }
 
 // The agent settings panel replaces the composer, hiding the Agent button; Back closes it without saving.
@@ -542,11 +540,14 @@ async function typePrompt(page: Page, prompt: string): Promise<void> {
 
 export type DownloadQuality = "original" | "upscaled";
 
-export async function downloadMedia(page: Page, mediaId: string, targetStem: string, quality: DownloadQuality = "original"): Promise<string[]> {
+// `waitMs` caps each try's wait for the file (see downloadTile). An older tile far down the grid is not rendered until
+// it is scrolled to, so one that is not on screen is looked for with a scan first.
+export async function downloadMedia(page: Page, mediaId: string, targetStem: string, quality: DownloadQuality = "original", waitMs?: number, fallbackToOriginal = true): Promise<string[]> {
   // A tile that has just finished rendering is still settling and the grid re-renders around it, so give it a moment.
   await scrollToTop(page);
   await pause(page, 2500);
   const tile = mediaTile(page, mediaId);
+  if (!mediaId.startsWith("title:") && !(await tile.count())) await scanGrid(page, (seen) => seen.some((x) => x.id === mediaId)).catch(() => {});
   await tile.waitFor({ state: "visible", timeout: 30_000 }).catch(() => {
     throw new Error(
       `The finished file is in Flow but could not be found again in the grid${mediaId.startsWith("title:") ? ` (looked for "${mediaId.slice(6)}")` : ""}. ` +
@@ -556,7 +557,7 @@ export async function downloadMedia(page: Page, mediaId: string, targetStem: str
   // Grab the title NOW, while the id still resolves, so the download can re-find this exact tile later even if the
   // virtualised grid unmounts and remounts it between steps.
   const title = (await tile.getAttribute("aria-label").catch(() => null)) ?? undefined;
-  return downloadTile(page, tileByIdOrTitle(page, mediaId, title), targetStem, quality);
+  return downloadTile(page, tileByIdOrTitle(page, mediaId, title), targetStem, quality, waitMs, fallbackToOriginal);
 }
 
 type TileResolver = () => Promise<Locator>;
@@ -605,27 +606,78 @@ function downloadsNow(): Set<string> {
   return seen;
 }
 
-// Waits for a file to finish arriving in our download directory and returns it.
-async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs: number): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  let stable: { path: string; size: number } | undefined;
+// Waits for a file to finish arriving and returns it. Chrome is told to save into our own folder, and a file there
+// wins. ~/Downloads is only a fallback for when that setting has been reset behind our back, and every other program
+// on the PC shares it: on 2026-11-21 a download manager's 7 KB fragment of a program landed there mid-wait and was
+// saved as a Flow image. So a file there only counts after a short grace period (our own folder wins any race), only
+// while nothing is arriving in our own folder, and only if it really is a picture, video or ZIP - and the job says
+// when one was taken from there. (The old check also kept one "last seen" file, so two new files at once flipped it
+// back and forth and never settled.)
+let fromSystemDownloads = 0; // how many files came from ~/Downloads since the process started, for the job note
+
+// Flow's image upscales have a daily limit. Past it, Flow answers PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (seen
+// 2026-11-21), shows "Upscaling failed!" and sends no file - and each request used to wait out 3 x the full download
+// wait for nothing. A failed upscale is now spotted at once, and for the next few hours downloads go straight to the
+// original size (or, where only 2K will do, fail at once) instead of asking again.
+export class UpscaleFailed extends Error {}
+const UPSCALE_RETRY_AFTER_MS = 3 * 60 * 60_000;
+let upscaleFailedAt = 0;
+let upscaleFallbacks = 0; // images saved at original size because the upscale failed, since the process started
+let lastQuality: DownloadQuality = "original";
+export const lastDownloadQuality = (): DownloadQuality => lastQuality;
+const upscaleBlocked = () => Date.now() - upscaleFailedAt < UPSCALE_RETRY_AFTER_MS;
+
+async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs: number, watchUpscale = false): Promise<string> {
+  const started = Date.now();
+  let tick = 0;
+  const deadline = started + timeoutMs;
+  const sizes = new Map<string, number>();
+  const ignored = new Set<string>();
   while (Date.now() < deadline) {
     // Every quarter second: an image is there in well under a second, and a size that held still across two checks
     // still proves Chrome has finished writing it.
     await pause(page, 250);
-    // Both places: ours, and Chrome's own folder for when the override has been reset behind our back.
-    const candidates: string[] = [];
+    if (watchUpscale && ++tick % 4 === 0) {
+      const failed = await page
+        .evaluate(() => [...document.querySelectorAll("mat-snack-bar-container, [role=alert], [role=status], [aria-live]")].some((e) => /upscaling failed/i.test((e as HTMLElement).innerText)))
+        .catch(() => false);
+      if (failed) throw new UpscaleFailed("Flow could not upscale this image (\"Upscaling failed\"): its daily upscale limit is probably used up.");
+    }
+    let ownBusy = false;
     for (const dir of [DOWNLOAD_DIR, SYSTEM_DOWNLOADS]) {
       if (!existsSync(dir)) continue;
+      const own = dir === DOWNLOAD_DIR;
       for (const f of readdirSync(dir)) {
-        if (before.has(`${dir}/${f}`) || f.endsWith(".crdownload") || f.startsWith(".")) continue;
-        candidates.push(join(dir, f));
+        const path = join(dir, f);
+        if (before.has(`${dir}/${f}`) || ignored.has(path) || f.startsWith(".")) continue;
+        if (/\.(crdownload|tmp|part|partial)$/i.test(f)) {
+          if (own) ownBusy = true;
+          continue;
+        }
+        if (!own && (ownBusy || Date.now() - started < 3000)) continue;
+        let size: number;
+        try {
+          size = statSync(path).size;
+        } catch {
+          continue; // gone again: somebody's temporary file
+        }
+        if (own) ownBusy = true;
+        const last = sizes.get(path);
+        sizes.set(path, size);
+        if (last !== size || size <= 0) continue;
+        if (!own) {
+          let kind = ".bin";
+          try {
+            kind = extensionOf(path);
+          } catch {}
+          if (kind === ".bin") {
+            ignored.add(path);
+            continue;
+          }
+          fromSystemDownloads++;
+        }
+        return path;
       }
-    }
-    for (const path of candidates) {
-      const size = statSync(path).size;
-      if (stable?.path === path && stable.size === size && size > 0) return path;
-      stable = { path, size };
     }
   }
   throw new Error("Flow started the download but no file arrived in either the tool's folder or ~/Downloads.");
@@ -709,10 +761,20 @@ async function renameTile(page: Page, tile: Locator, title: string): Promise<boo
   }
 }
 
-async function downloadTile(page: Page, target: Locator | TileResolver, targetStem: string, quality: DownloadQuality): Promise<string[]> {
+// `waitMs` caps how long one try waits for the file. Video upscales can take minutes, so the default stays long; an
+// image upscale normally arrives in ~20 s, and on 2026-11-21 one image's upscale never came, which held an agent batch
+// for 30 min (3 tries x 10 min) - agent image batches pass a shorter wait and let that scene be made again instead.
+// `fallbackToOriginal`: when Flow cannot upscale, save the original size instead (the default; a batch should never lose
+// an image over it) or fail at once with UpscaleFailed (for callers that only want the upscale).
+async function downloadTile(page: Page, target: Locator | TileResolver, targetStem: string, quality: DownloadQuality, waitMs?: number, fallbackToOriginal = true): Promise<string[]> {
   await useOwnDownloadDir(page);
   const resolve: TileResolver = typeof target === "function" ? target : async () => target;
   let lastError: unknown;
+  if (quality === "upscaled" && upscaleBlocked()) {
+    if (!fallbackToOriginal) throw new UpscaleFailed("Flow's upscales failed earlier in this run (daily limit); not asking again yet.");
+    quality = "original";
+    upscaleFallbacks++;
+  }
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const tile = await resolve();
@@ -736,10 +798,11 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
       if (await original.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) {
         const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: /upscaled/i }).first();
         const wanted = quality === "upscaled" && (await upscaled.isVisible().catch(() => false)) ? upscaled : original;
+        lastQuality = wanted === upscaled ? "upscaled" : "original";
         await wanted.click();
-      }
+      } else lastQuality = "original";
       // Upscales are rendered on demand, so they can take minutes to appear.
-      const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000);
+      const file = await waitForDownloadedFile(page, before, waitMs ?? (quality === "upscaled" ? 600_000 : 180_000), lastQuality === "upscaled");
       const kind = extensionOf(file);
       let saved: string[];
       if (kind === ".zip") saved = unpackTakes(file, targetStem);
@@ -754,6 +817,14 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
     } catch (err) {
       lastError = err;
       await page.keyboard.press("Escape").catch(() => {});
+      if (err instanceof UpscaleFailed) {
+        upscaleFailedAt = Date.now();
+        if (!fallbackToOriginal) throw err;
+        // Same tile again at the original size; that attempt does not count against the three.
+        quality = "original";
+        upscaleFallbacks++;
+        attempt--;
+      }
       await pause(page, 2000);
     }
   }
@@ -841,7 +912,7 @@ export async function runGeneration(job: Job): Promise<string[]> {
   const s = job.params;
 
   await ensureProjectGrid(page);
-  const agent = page.getByRole("button", { name: "Agent", exact: true });
+  const agent = page.getByRole("button", { name: /^(Flow )?Agent$/ });
   if ((await agent.getAttribute("aria-pressed")) === "true") await agent.click();
   const clear = page.getByRole("button", { name: "Clear prompt" });
   if (await clear.isVisible().catch(() => false)) await clear.click();
@@ -1422,25 +1493,50 @@ async function setAgentMode(page: Page, on: boolean): Promise<void> {
   }
 }
 
-// "Never" lets the agent generate without asking; it is switched back to "Always" as soon as the batch ends.
+// Flow's agent settings panel, mapped live on 2026-11-21. The prompt box's "Agent settings" button opens it (older Flow
+// called it "Settings"). "Confirm before generating" is a pair of radios, Always / Never; Flow says it governs videos.
+// "Image defaults" opens a second page with the model (radio labels), aspect ratio, number of outputs (x1-x4) and a
+// thinking level. Each choice is saved the moment it is clicked - the Save button is gone - and Back leaves each page.
 async function setAgentSettings(page: Page, confirm: "Always" | "Never", imageAspect?: string): Promise<void> {
-  // Scoped to the prompt box: Flow added a second "Settings" button to the top bar ("View settings", seen 2026-10-13),
-  // and an unscoped lookup matched both and failed every agent batch.
   await clearBackdrops(page);
-  await page.locator("flow-base-prompt-box").getByRole("button", { name: "Settings", exact: true }).click();
+  const panel = page.locator("flow-agent-panel");
+  const heading = (name: string) => panel.getByRole("heading", { name, exact: true });
+  const imageDefaults = panel.getByRole("button", { name: /Image defaults/ });
+  if (!(await heading("Agent settings").isVisible().catch(() => false))) {
+    // Scoped to the prompt box: the top bar has a settings button of its own ("View settings", seen 2026-10-13), and an
+    // unscoped lookup matched both and failed every agent batch.
+    await page
+      .locator("flow-base-prompt-box")
+      .getByRole("button", { name: /^(Agent settings|Settings)$/ })
+      .click({ timeout: 8000 });
+  }
   try {
-    await page.getByRole("heading", { name: "Agent settings" }).waitFor({ state: "visible", timeout: 8000 });
-    await page.getByRole("radio", { name: new RegExp(`^${confirm}`) }).click();
+    await heading("Agent settings").waitFor({ state: "visible", timeout: 8000 });
+    await panel.getByRole("radio", { name: new RegExp(`^${confirm}\\b`) }).click({ timeout: 5000 });
     if (imageAspect) {
-      await page.getByRole("radio", { name: imageAspect, exact: true }).first().click();
-      await page.getByRole("radio", { name: "x1", exact: true }).first().click();
+      await imageDefaults.click({ timeout: 5000 });
+      await heading("Image defaults").waitFor({ state: "visible", timeout: 8000 });
       await pickAgentImageModel(page);
+      // A radio's name may carry its icon's ligature text ("crop_16_9 16:9"), so only the end of the name is compared.
+      const ratio = new RegExp(`(^|\\s)${imageAspect.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+      await panel.getByRole("radio", { name: ratio }).first().click({ timeout: 5000 });
+      await panel.getByRole("radio", { name: /^x1$/ }).click({ timeout: 5000 });
+      await pause(page, 600);
+      await panel.getByRole("button", { name: "Back", exact: true }).click({ timeout: 5000 });
+      await heading("Agent settings").waitFor({ state: "visible", timeout: 8000 });
+      // Flow sums the defaults up on the button ("Nano Banana 2.1, 16:9, 1 output"): a choice that did not stick is an
+      // error here, rather than a batch that silently makes two of everything in the wrong shape.
+      const summary = (await imageDefaults.innerText()).replace(/\s+/g, " ").trim();
+      if (!summary.includes(imageAspect) || !/\b1 output\b/.test(summary)) throw new Error(`Flow's agent image defaults did not take (${summary}).`);
     }
-    await pause(page, 300);
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await pause(page, 1200);
+    // Older Flow saved on a button; harmless when it is not there.
+    const save = panel.getByRole("button", { name: "Save", exact: true });
+    if (await save.isVisible().catch(() => false)) await save.click();
+    await pause(page, 800);
   } finally {
-    // Saved or not, never leave the panel covering the composer: the next step needs the Agent button.
+    // Never leave the panel covering the composer: the next step needs the Agent button. Twice, in case an error left
+    // it on the Image defaults page; the second Back only runs if the panel is still open.
+    await closeAgentSettings(page);
     await closeAgentSettings(page);
   }
 }
@@ -1465,25 +1561,58 @@ async function closeAgentSession(page: Page): Promise<void> {
 const STOP_WORDS = new Set("the and with from into over under that this then than are was for her his its their onto next near across wide shot close scene image".split(" "));
 const words = (text: string) => new Set(text.toLowerCase().match(/[a-z0-9']{3,}/g)?.filter((w) => !STOP_WORDS.has(w)) ?? []);
 
-// Returns, per scene, the indexes of the tiles that belong to it (best match first). A tile counts when at least
-// half of the scene's meaningful words appear in the prompt Flow stored for that tile.
-export function matchScenes(scenes: string[], prompts: string[]): number[][] {
-  const sceneWords = scenes.map(words);
+// The "Scene N" label the agent is asked to start every image prompt with.
+const sceneLabel = (prompt: string) => Number(/^\W*scene\s*(\d{1,3})\b/i.exec(prompt.trim().slice(0, 40))?.[1] ?? NaN);
+
+// Returns, per scene, the indexes of the tiles that belong to it (best match first). A wrong image in a scene's place
+// is worse than a missing one (a missing scene is simply made again one by one), so a tile is only given to a scene it
+// clearly belongs to:
+// - Prompts in one batch usually share a long style suffix, and a film's 2026-11-21 batch matched images to the wrong
+//   scenes on those shared words. So the batch's `style` words are left out, and each scene is judged on its OWN words:
+//   those that fewer than half the scenes of the whole batch (`context`, which a retry round of one scene still has)
+//   use, or all its words when that leaves fewer than three.
+// - A tile counts for a scene when at least half of the scene's own words appear in the prompt Flow stored for the tile,
+//   when it fits that scene by a clear margin over every other scene, and when its prompt shares at least a third of
+//   the scene's words overall (so a stray image from another job cannot pass on a few common words).
+// - A tile whose stored prompt starts with "Scene N" (`numbers` gives each scene's N) goes to that scene, still subject
+//   to the overall check.
+export function matchScenes(scenes: string[], prompts: string[], numbers?: number[], opts: { context?: string[]; style?: string } = {}): number[][] {
+  const styleWords = words(opts.style ?? "");
+  const own = (text: string) => new Set([...words(text)].filter((w) => !styleWords.has(w)));
+  const sceneWords = scenes.map(own);
+  const context = opts.context?.length ? opts.context : scenes;
+  const usedBy = new Map<string, number>();
+  for (const set of context.map(own)) for (const w of set) usedBy.set(w, (usedBy.get(w) ?? 0) + 1);
+  const shared = Math.max(2, Math.ceil(context.length / 2));
+  const ownWords = sceneWords.map((set) => {
+    const own = new Set([...set].filter((w) => (usedBy.get(w) ?? 0) < shared));
+    return own.size >= 3 ? own : set;
+  });
+  const share = (want: Set<string>, have: Set<string>) => (want.size ? [...want].filter((w) => have.has(w)).length / want.size : 0);
+
+  const out: number[][] = scenes.map(() => []);
+  const usedTiles = new Set<number>();
   const pairs: { scene: number; tile: number; score: number }[] = [];
   prompts.forEach((prompt, tile) => {
-    const have = words(prompt);
-    sceneWords.forEach((want, scene) => {
-      const hit = [...want].filter((w) => have.has(w)).length;
-      pairs.push({ scene, tile, score: want.size ? hit / want.size : 0 });
+    const have = own(prompt);
+    const overall = sceneWords.map((want) => share(want, have));
+    const label = numbers ? numbers.indexOf(sceneLabel(prompt)) : -1;
+    if (label >= 0 && overall[label] >= 1 / 3 && !out[label].length) {
+      out[label].push(tile);
+      usedTiles.add(tile);
+      return;
+    }
+    const scores = ownWords.map((want) => share(want, have));
+    scores.forEach((score, scene) => {
+      const rival = Math.max(0, ...scores.filter((_, k) => k !== scene));
+      if (score >= 0.5 && score - rival >= 0.15 && overall[scene] >= 1 / 3) pairs.push({ scene, tile, score });
     });
   });
   pairs.sort((x, y) => y.score - x.score);
-  const out: number[][] = scenes.map(() => []);
-  const usedTiles = new Set<number>();
   // First give every scene its single best tile, then hand leftover tiles to their best scene as extra takes.
   for (const firstPass of [true, false]) {
-    for (const { scene, tile, score } of pairs) {
-      if (score < 0.5 || usedTiles.has(tile) || (firstPass && out[scene].length)) continue;
+    for (const { scene, tile } of pairs) {
+      if (usedTiles.has(tile) || (firstPass && out[scene].length)) continue;
       out[scene].push(tile);
       usedTiles.add(tile);
     }
@@ -1495,6 +1624,8 @@ interface RoundOutcome {
   produced: number;
   timedOut: boolean;
   failedTiles: number;
+  // Downloads that still failed after downloadTile's own retries ("scene 8: <why>"), for the job's note.
+  downloadErrors: string[];
 }
 
 // One pass through Flow's agent for the given scene numbers: ask, wait, match the new tiles back to those scenes
@@ -1563,7 +1694,12 @@ async function agentRound(
   const lead = retry
     ? `${indexes.length} image(s) from the last batch failed to generate. Generate them again now, one image per scene`
     : `Generate exactly ${indexes.length} separate images, one image per scene, in scene order`;
-  const ask = `${lead}. Images only, never video. ${aspect} aspect ratio. Do not ask questions, generate them now.${legend} ${script}`;
+  // The label at the start of each image's prompt is what ties an image back to its scene most reliably.
+  const label = `Start each image's prompt with its scene label exactly as written here (for example "Scene ${numberOf(indexes[0])}:").`;
+  // Only said once here when the scenes do not already carry it (a caller may pass it purely for matching).
+  const styleText = s.agent_style?.replace(/\s+/g, " ").trim();
+  const style = styleText && !indexes.every((i) => scenes[i].replace(/\s+/g, " ").includes(styleText)) ? ` Use this same style for every image: ${styleText}` : "";
+  const ask = `${lead}. Images only, never video. ${aspect} aspect ratio. Do not ask questions, generate them now. ${label}${legend}${style} ${script}`;
   await page.locator(".ProseMirror").first().click();
   await page.keyboard.insertText(ask);
   await pause(page, 800);
@@ -1602,43 +1738,77 @@ async function agentRound(
 
   // Tiles finish in any order and the agent rewords prompts, so each image is matched back to its scene by the
   // prompt Flow stored for it ("Reuse prompt" puts that text in the composer).
+  // A prompt that cannot be read leaves its tile unmatched (its scene is asked for again) instead of failing the round.
   const prompts: string[] = [];
   for (const [k, tile] of fresh.entries()) {
     step(job, `matching image ${k + 1} of ${fresh.length} to its scene`);
-    await scanGrid(page, (seen) => seen.some((x) => x.id === tile.id));
-    const el = mediaTile(page, tile.id!);
-    await el.scrollIntoViewIfNeeded();
-    await el.hover();
-    await el.getByRole("button", { name: "Reuse prompt" }).click();
-    await pause(page, 900);
-    prompts.push(await page.locator(".ProseMirror").first().innerText());
+    let text = "";
+    for (let attempt = 0; attempt < 2 && !text; attempt++) {
+      try {
+        await scanGrid(page, (seen) => seen.some((x) => x.id === tile.id));
+        const el = mediaTile(page, tile.id!);
+        await el.scrollIntoViewIfNeeded();
+        await hoverTile(page, el, 250);
+        await el.getByRole("button", { name: "Reuse prompt" }).click({ timeout: 8000 });
+        await pause(page, 900);
+        text = await page.locator(".ProseMirror").first().innerText();
+      } catch {
+        await page.keyboard.press("Escape").catch(() => {});
+        await pause(page, 1500);
+      }
+    }
+    prompts.push(text);
   }
   await closeAgentSession(page);
 
   const assigned = matchScenes(
     indexes.map((i) => scenes[i]),
     prompts,
+    indexes.map(numberOf),
+    { context: scenes, style: s.agent_style },
   );
   const drop = Number(process.env.FLOW_MCP_SIMULATE_MISSING ?? 0); // test hook: pretend this scene number failed
   mkdirSync(s.output_dir, { recursive: true });
   let produced = 0;
+  const downloadErrors: string[] = [];
   for (const [n, tileIndexes] of assigned.entries()) {
     const sceneIndex = indexes[n];
     if (!tileIndexes.length || (numberOf(sceneIndex) === drop && !s.agent_numbers)) continue;
+    let got = false;
     for (const [v, tileIndex] of tileIndexes.entries()) {
       const id = fresh[tileIndex].id!;
       const started = Date.now();
-      // New tiles sit at the top of the grid, so a scan is only needed when this one has scrolled out of the page.
-      if (!(await mediaTile(page, id).count())) await scanGrid(page, (seen) => seen.some((x) => x.id === id));
       const stem = join(s.output_dir, `scene-${String(numberOf(sceneIndex)).padStart(2, "0")}${v ? `-v${v + 1}` : ""}`);
       step(job, `downloading scene ${numberOf(sceneIndex)}`);
-      files.push(...(await downloadTile(page, mediaTile(page, id), stem, s.download_quality ?? "original")));
+      // downloadTile already tries three times. If it still fails, this scene is left undone (the next round or the
+      // one-by-one pass makes it again) and the other scenes' downloads go ahead, rather than the error ending the
+      // whole batch with images made in Flow but never saved.
+      try {
+        // New tiles sit at the top of the grid, so a scan is only needed when this one has scrolled out of the page.
+        const tile: TileResolver = async () => {
+          if (!(await mediaTile(page, id).count())) await scanGrid(page, (seen) => seen.some((x) => x.id === id));
+          return mediaTile(page, id);
+        };
+        files.push(...(await downloadTile(page, tile, stem, s.download_quality ?? "original", 150_000)));
+        got = true;
+        // Which Flow tile this image is, beside it, so the same image can be fetched again later (e.g. as a 2K
+        // upscale once Flow serves upscales again) with downloadMedia - no new generation, nothing to re-check.
+        try {
+          writeFileSync(`${stem}.flow.json`, JSON.stringify({ media_id: id, name: fresh[tileIndex].name, quality: lastQuality, saved: new Date().toISOString() }));
+        } catch {}
+      } catch (err) {
+        downloadErrors.push(`scene ${numberOf(sceneIndex)}: ${(err as Error).message.split(/\r?\n/)[0].slice(0, 160)}`);
+        step(job, `scene ${numberOf(sceneIndex)} did not download`);
+        await page.keyboard.press("Escape").catch(() => {});
+        await scrollToTop(page).catch(() => {});
+      }
       await pause(page, Math.max(0, downloadPace() - (Date.now() - started)));
     }
+    if (!got) continue;
     done.add(sceneIndex);
     produced++;
   }
-  return { produced, timedOut, failedTiles };
+  return { produced, timedOut, failedTiles, downloadErrors };
 }
 
 // Hands a whole multi-scene script to Flow's own agent, which generates every image in parallel (seconds instead
@@ -1775,6 +1945,9 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
   let failedTiles = 0;
   let agentRetries = 0;
   let agentProblem = "";
+  const fallbackBefore = fromSystemDownloads;
+  const smallBefore = upscaleFallbacks;
+  const downloadErrors: string[] = [];
   try {
     // References are uploaded once with readable names (the agent sees them), before Agent mode hides the upload menu.
     if (s.agent_refs?.length && !s.agent_ref_assets?.length) {
@@ -1789,8 +1962,10 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
     }
     step(job, "switching Agent mode on");
     await setAgentMode(page, true);
-    step(job, "setting the agent to generate without asking");
-    await setAgentSettings(page, "Never", s.aspect_ratio ?? "16:9");
+    // Flow's "Confirm before generating" now covers videos only (2026-11-21), so an image batch leaves it on "Always":
+    // the agent makes images without asking, and anything that turns into a video still has to ask first.
+    step(job, "setting the agent's image defaults (1 output each)");
+    await setAgentSettings(page, "Always", s.aspect_ratio ?? "16:9");
     for (let round = 0; round < 3; round++) {
       const todo = scenes.map((_, i) => i).filter((i) => !done.has(i));
       if (!todo.length) break;
@@ -1801,6 +1976,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
       const out = await agentRound(page, job, scenes, todo, round > 0, files, done);
       agentTimedOut ||= out.timedOut;
       failedTiles = out.failedTiles;
+      downloadErrors.push(...out.downloadErrors);
       if (!out.produced) break; // the agent delivered nothing this round: stop asking it
     }
   } catch (err) {
@@ -1844,7 +2020,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
       ...job,
       files: [],
       params: {
-        prompt: scenes[i],
+        prompt: s.agent_style && !scenes[i].includes(s.agent_style.trim()) ? `${scenes[i].trim().replace(/[.\s]*$/, ".")} ${s.agent_style}` : scenes[i],
         type: "image",
         max_credits: 0,
         reference_images: refsFor(i),
@@ -1876,10 +2052,13 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
     failed.length ? `still failed: scene ${failed.join(", ")} (use Retry)` : "",
     agentProblem ? `agent mode failed (${agentProblem}), so the images were made one by one` : "",
     agentTimedOut ? "the agent stalled and was stopped" : "",
+    downloadErrors.length ? `${downloadErrors.length} download(s) failed, first ${downloadErrors[0]}` : "",
     `${done.size} of ${scenes.length} scenes came from the agent`,
     s.agent_refs?.length ? `${s.agent_refs.length} reference image(s) attached` : "",
     agentRetries ? `${agentRetries} asked again` : "",
     failedTiles ? `${failedTiles} tile(s) failed in Flow` : "",
+    fromSystemDownloads > fallbackBefore ? `${fromSystemDownloads - fallbackBefore} file(s) were picked up from ~/Downloads: check they are the right images` : "",
+    upscaleFallbacks > smallBefore ? `${upscaleFallbacks - smallBefore} image(s) saved at original size: Flow's daily upscale limit is used up` : "",
     missing.length > failed.length ? `${missing.length - failed.length} re-run one by one` : "",
   ]
     .filter(Boolean)
