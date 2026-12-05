@@ -338,6 +338,37 @@ async function pickRadio(page: Page, name: string | RegExp): Promise<void> {
   }
 }
 
+// Video mode still offers the aspect ratio as radios (16:9, 9:16). Image mode no longer does (mapped live 2026-12-06):
+// it is a menu button `Aspect ratio: 16:9` (aria-haspopup menu) whose menu lists 14 menuitemradio entries named
+// "<ratio> <description>" ("16:9 Widescreen", "9:16 Stories", "21:9 Cinematic", ...). Looking only for a radio made
+// every image job with an aspect ratio fail with "Flow has no "16:9" option" while Flow showed 16:9 on screen.
+// Escape closes that menu and leaves the settings popover open.
+async function pickAspect(page: Page, ratio: string): Promise<void> {
+  const radio = page.getByRole("radio", { name: ratio, exact: true }).first();
+  const trigger = page.getByRole("button", { name: /^Aspect ratio:/ }).first();
+  const showing = async () => (await radio.isVisible().catch(() => false)) || (await trigger.isVisible().catch(() => false));
+  if (!(await showing())) await openSettings(page).catch(() => undefined);
+  if (await radio.isVisible().catch(() => false)) return pickRadio(page, ratio);
+  if (!(await trigger.isVisible().catch(() => false))) throw new Error(`Flow has no "${ratio}" option for the current mode/model.`);
+  const token = new RegExp(`(^|\\s)${ratio.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`);
+  const current = (await trigger.getAttribute("aria-label")) ?? "";
+  if (token.test(current.replace(/^Aspect ratio:\s*/, ""))) return;
+  await trigger.click();
+  const items = page.getByRole("menuitemradio");
+  await items.first().waitFor({ state: "visible", timeout: 5000 });
+  const names = (await items.allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim());
+  const index = names.findIndex((n) => token.test(n));
+  if (index < 0) {
+    await page.keyboard.press("Escape");
+    await pause(page, 300);
+    throw new Error(`Flow has no "${ratio}" aspect ratio for this mode/model. Offered: ${names.join(", ")}.`);
+  }
+  await items.nth(index).click();
+  await pause(page, 500);
+  const now = (await trigger.getAttribute("aria-label").catch(() => "")) ?? "";
+  if (!token.test(now.replace(/^Aspect ratio:\s*/, ""))) throw new Error(`Picked "${names[index]}" but Flow still shows "${now}".`);
+}
+
 // Image jobs use the newest Nano Banana unless another model is named (the user's call, 2026-10-13: "should always
 // default to latest"). The menu then held Nano Banana Pro, 2 Lite and 2.1 - the plain "Nano Banana 2" was gone, and
 // asking for it by name picked whichever came first. The newest is the highest version number that is not a Lite model,
@@ -429,7 +460,7 @@ async function applySettings(page: Page, job: Job): Promise<number> {
   await openSettings(page);
   await pickRadio(page, s.type === "image" ? "Image" : "Video");
   if (s.type === "video") await pickRadio(page, framesMode ? "Frames" : "Ingredients");
-  if (s.aspect_ratio) await pickRadio(page, s.aspect_ratio);
+  if (s.aspect_ratio) await pickAspect(page, s.aspect_ratio);
   const model = s.type === "image" && LEGACY_IMAGE_MODEL.test(s.model ?? "") ? LATEST_IMAGE_MODEL : s.model;
   if (model) await pickModel(page, model);
   if (s.type === "video" && s.resolution) await pickRadio(page, new RegExp(`^${s.resolution}`));
