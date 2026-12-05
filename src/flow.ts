@@ -350,9 +350,17 @@ async function pickAspect(page: Page, ratio: string): Promise<void> {
   if (!(await showing())) await openSettings(page).catch(() => undefined);
   if (await radio.isVisible().catch(() => false)) return pickRadio(page, ratio);
   if (!(await trigger.isVisible().catch(() => false))) throw new Error(`Flow has no "${ratio}" option for the current mode/model.`);
+  await pickAspectFromMenu(page, trigger, ratio);
+}
+
+// The same menu sits on the agent's "Image defaults" page (mapped 2026-12-06). There Escape does NOT close it: the
+// menu's `settings-menu-backdrop` stays and swallows every later click (Back included). So when nothing is picked the
+// menu is shut with Escape and, if it is still open, one click on the topmost backdrop - never more, since in the
+// composer a second backdrop click would also close the settings popover underneath.
+async function pickAspectFromMenu(page: Page, trigger: Locator, ratio: string): Promise<void> {
   const token = new RegExp(`(^|\\s)${ratio.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`);
-  const current = (await trigger.getAttribute("aria-label")) ?? "";
-  if (token.test(current.replace(/^Aspect ratio:\s*/, ""))) return;
+  const shown = async () => ((await trigger.getAttribute("aria-label").catch(() => "")) ?? "").replace(/^Aspect ratio:\s*/, "");
+  if (token.test(await shown())) return;
   await trigger.click();
   const items = page.getByRole("menuitemradio");
   await items.first().waitFor({ state: "visible", timeout: 5000 });
@@ -361,12 +369,16 @@ async function pickAspect(page: Page, ratio: string): Promise<void> {
   if (index < 0) {
     await page.keyboard.press("Escape");
     await pause(page, 300);
-    throw new Error(`Flow has no "${ratio}" aspect ratio for this mode/model. Offered: ${names.join(", ")}.`);
+    if (await page.getByRole("menu").count()) {
+      await page.locator(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing").last().click({ force: true, timeout: 4000 }).catch(() => {});
+      await pause(page, 300);
+    }
+    throw new Error(`Flow has no "${ratio}" aspect ratio here. Offered: ${names.join(", ")}.`);
   }
   await items.nth(index).click();
   await pause(page, 500);
-  const now = (await trigger.getAttribute("aria-label").catch(() => "")) ?? "";
-  if (!token.test(now.replace(/^Aspect ratio:\s*/, ""))) throw new Error(`Picked "${names[index]}" but Flow still shows "${now}".`);
+  const now = await shown();
+  if (!token.test(now)) throw new Error(`Picked "${names[index]}" but Flow still shows "${now}".`);
 }
 
 // Image jobs use the newest Nano Banana unless another model is named (the user's call, 2026-10-13: "should always
@@ -1548,9 +1560,13 @@ async function setAgentSettings(page: Page, confirm: "Always" | "Never", imageAs
       await imageDefaults.click({ timeout: 5000 });
       await heading("Image defaults").waitFor({ state: "visible", timeout: 8000 });
       await pickAgentImageModel(page);
-      // A radio's name may carry its icon's ligature text ("crop_16_9 16:9"), so only the end of the name is compared.
+      // Older Flow: radios, whose name may carry the icon's ligature text ("crop_16_9 16:9"), so only the end of the
+      // name is compared. Since 2026-12 it is the "Aspect ratio: 16:9" menu button (pickAspectFromMenu).
       const ratio = new RegExp(`(^|\\s)${imageAspect.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
-      await panel.getByRole("radio", { name: ratio }).first().click({ timeout: 5000 });
+      const ratioRadio = panel.getByRole("radio", { name: ratio }).first();
+      const ratioMenu = panel.getByRole("button", { name: /^Aspect ratio:/ }).first();
+      if (await ratioRadio.isVisible().catch(() => false)) await ratioRadio.click({ timeout: 5000 });
+      else await pickAspectFromMenu(page, ratioMenu, imageAspect);
       await panel.getByRole("radio", { name: /^x1$/ }).click({ timeout: 5000 });
       await pause(page, 600);
       await panel.getByRole("button", { name: "Back", exact: true }).click({ timeout: 5000 });
