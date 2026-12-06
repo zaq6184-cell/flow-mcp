@@ -934,6 +934,25 @@ async function showAllMedia(page: Page, thorough = false): Promise<void> {
   await clearBackdrops(page);
 }
 
+// The "Flow Agent" switch at the foot of the composer. On 2026-12-07 it was missing from the page for several minutes
+// after the project was reopened, and every queued job waited Playwright's 30 s for it and failed with a bare
+// "locator.getAttribute: Timeout", while the same page a little later (and a fresh flow-mcp) found it at once. So look
+// briefly, reload the project once if it is not there, and say plainly what is missing if it still is not.
+async function agentSwitch(page: Page): Promise<Locator> {
+  const agent = page.getByRole("button", { name: /^(Flow )?Agent$/ }).first();
+  const present = (timeout: number) => agent.waitFor({ state: "attached", timeout }).then(() => true, () => false);
+  if (await present(8000)) return agent;
+  await dismissOverlays(page);
+  await page.goto(inEnglish(page.url()), { waitUntil: "domcontentloaded" });
+  await pause(page, 3000);
+  await ensureProjectGrid(page);
+  if (await present(20_000)) return agent;
+  throw new Error(
+    `Flow's "Flow Agent" switch is not on the page, even after reloading the project, so the prompt box could not be set up. ` +
+      `Check that the Flow window shows the project with its prompt box at the bottom, then retry the job (nothing was generated or charged).`,
+  );
+}
+
 async function ensureProjectGrid(page: Page): Promise<void> {
   await dismissOverlays(page);
   const root = page.url().match(/^https:\/\/[^/]+\/project\/[0-9a-f-]{36}/)?.[0];
@@ -955,7 +974,7 @@ export async function runGeneration(job: Job): Promise<string[]> {
   const s = job.params;
 
   await ensureProjectGrid(page);
-  const agent = page.getByRole("button", { name: /^(Flow )?Agent$/ });
+  const agent = await agentSwitch(page);
   if ((await agent.getAttribute("aria-pressed")) === "true") await agent.click();
   const clear = page.getByRole("button", { name: "Clear prompt" });
   if (await clear.isVisible().catch(() => false)) await clear.click();
@@ -1517,7 +1536,7 @@ export async function runEdit(job: Job): Promise<string[]> {
 // mode on then breaks the NEXT job, which expects the plain composer - a free character build failed that way. So this
 // confirms the toggle actually landed rather than assuming the click worked.
 async function setAgentMode(page: Page, on: boolean): Promise<void> {
-  const agent = page.getByRole("button", { name: /^(Flow )?Agent$/ });
+  const agent = await agentSwitch(page);
   // Playwright says why a click did not land ("<div ...> intercepts pointer events", "element is not visible"); keep
   // that, so a failure names what was in the way instead of guessing.
   let why = "";
