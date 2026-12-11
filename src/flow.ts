@@ -2086,7 +2086,11 @@ async function setAgentSettings(page: Page, confirm: "Always" | "Never", imageAs
   }
   try {
     await heading("Agent settings").waitFor({ state: "visible", timeout: 8000 });
-    await panel.getByRole("radio", { name: new RegExp(`^${confirm}\\b`) }).click({ timeout: 5000 });
+    // The panel slides in: on 2026-12-11 a click on "Always" met "element is not stable" and then timed out, although
+    // it was already chosen. Let it settle, and only click a choice that is not already set.
+    await pause(page, 600);
+    const confirmRadio = panel.getByRole("radio", { name: new RegExp(`^${confirm}\\b`) });
+    if ((await confirmRadio.getAttribute("aria-checked").catch(() => null)) !== "true") await confirmRadio.click({ timeout: 8000 });
     if (imageAspect) {
       // Aspect, outputs and model live in the "Image defaults" sub-panel, and every change saves by itself.
       await imageDefaults.click({ timeout: 5000 });
@@ -2203,6 +2207,10 @@ interface RoundOutcome {
   downloadErrors: string[];
   // What the agent wrote back, when it drew nothing (it answers in text instead of generating).
   reply?: string;
+  // Images Flow made this round, and how many of them could not be told apart well enough to give to a scene. A round
+  // can draw images yet save none (all unmatched, or every download failed): that is not "the agent drew nothing".
+  drawn: number;
+  unmatched: number;
 }
 
 // Scenes per request to Flow's agent. 17 and 20 worked; 30 and 39 came back with nothing drawn (2026-11-07).
@@ -2328,7 +2336,7 @@ async function agentRound(
       .join(" ")
       .slice(0, 600);
     await closeAgentSession(page);
-    return { produced: 0, timedOut, failedTiles, downloadErrors: [], reply: reply || undefined };
+    return { produced: 0, timedOut, failedTiles, downloadErrors: [], reply: reply || undefined, drawn: 0, unmatched: 0 };
   }
 
   // Tiles finish in any order and the agent rewords prompts, so each image is matched back to its scene by the
@@ -2421,7 +2429,7 @@ async function agentRound(
     done.add(scene);
     produced++;
   }
-  return { produced, timedOut, failedTiles, downloadErrors };
+  return { produced, timedOut, failedTiles, downloadErrors, drawn: fresh.length, unmatched: new Set(fresh.map((t) => t.id)).size - new Set(wanted.map((w) => w.id)).size };
 }
 
 // Hands a whole multi-scene script to Flow's own agent, which generates every image in parallel (seconds instead
@@ -2564,6 +2572,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
   const smallBefore = upscaleFallbacks;
   const downloadErrors: string[] = [];
   let collectionProblem = "";
+  let unmatchedTiles = 0;
   try {
     // References are uploaded once with readable names (the agent sees them), before Agent mode hides the upload menu.
     if (s.agent_refs?.length && !s.agent_ref_assets?.length) {
@@ -2596,9 +2605,12 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
         agentTimedOut ||= out.timedOut;
         failedTiles = out.failedTiles;
         downloadErrors.push(...out.downloadErrors);
+        unmatchedTiles += out.unmatched;
         if (!out.produced) {
-          // The agent drew nothing for a whole request: stop asking it, and never quietly switch to one by one.
-          if (!done.size) agentProblem = `it drew nothing${out.reply ? `; it said: "${out.reply}"` : ""}.`;
+          // Nothing saved from a whole request: stop asking the agent. Only when Flow made no image at all is the agent
+          // itself the problem; images it drew but that could not be matched or saved leave their scenes missing, and
+          // those are re-made one by one (up to 3) or returned as "still failed" below, as before the 2026-12-11 merge.
+          if (!out.drawn && !done.size) agentProblem = `it drew nothing${out.reply ? `; it said: "${out.reply}"` : ""}.`;
           break rounds;
         }
       }
@@ -2699,6 +2711,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
     agentProblem ? `agent mode failed (${agentProblem}), so the images were made one by one` : "",
     agentTimedOut ? "the agent stalled and was stopped" : "",
     downloadErrors.length ? `${downloadErrors.length} download(s) failed, first ${downloadErrors[0]}` : "",
+    unmatchedTiles ? `${unmatchedTiles} image(s) Flow made could not be matched to a scene (they stay in Flow)` : "",
     `${done.size} of ${scenes.length} scenes came from the agent`,
     s.agent_refs?.length ? `${s.agent_refs.length} reference image(s) attached` : "",
     agentRetries ? `${agentRetries} asked again` : "",
