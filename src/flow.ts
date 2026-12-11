@@ -535,7 +535,7 @@ async function applySettings(page: Page, job: Job): Promise<number> {
   // The quote is "<N> credits". Low balances add an "Add AI credits" banner link that the old /credits?$/ also matched.
   const costText = await page.getByRole("link", { name: /^\d[\d,]*\s+credits?$/ }).first().innerText();
   // "1,200 credits" is 1200: drop every non-digit, as readCredits does (the first digit run alone read 1).
-  const cost = Number(costText.replace(/[^\d]/g, "") || NaN);
+  const cost = Number(costText.match(/\d[\d,]*/)?.[0].replace(/,/g, "") ?? NaN);
   await closeSettings(page);
   if (Number.isNaN(cost)) throw new Error(`Could not read the credit cost from Flow ("${costText}").`);
   return cost;
@@ -1994,7 +1994,7 @@ export async function runExtend(job: Job): Promise<string[]> {
   for (let i = 0; i < seconds - min; i++) await page.keyboard.press("ArrowRight");
   await pause(page, 500);
   const quote = await page.getByRole("link", { name: /^\d[\d,]*\s+credits?$/ }).first().innerText();
-  const cost = Number(quote.replace(/[^\d]/g, "") || NaN);
+  const cost = Number(quote.match(/\d[\d,]*/)?.[0].replace(/,/g, "") ?? NaN);
   const landed = Number(await slider.inputValue());
   await closePopover();
   await pause(page, 400);
@@ -2032,13 +2032,9 @@ export async function runExtend(job: Job): Promise<string[]> {
     else if (seen) break;
     else if (Date.now() > deadline - EDIT_TIMEOUT_MS + 20_000) {
       const failure = text.split("\n").find((l) => FAILURE_TEXT.test(l));
-      await leave();
       throw new Error(`Flow did not start the extension${failure ? `: ${failure.slice(0, 300)}` : "."} Check the clip in Flow before trying again.`);
     }
-    if (Date.now() > deadline) {
-      await leave();
-      throw new Error("Timed out waiting for Flow to finish the extension. Check the clip in Flow before trying again: it may still finish and be charged.");
-    }
+    if (Date.now() > deadline) throw new Error("Timed out waiting for Flow to finish the extension. Check the clip in Flow before trying again: it may still finish and be charged.");
   }
   job.progress = undefined;
   const after = await total();

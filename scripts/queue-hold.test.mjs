@@ -22,7 +22,7 @@ test('a queued job waits while a direct call holds the Flow tab', async () => {
   assert.equal(job.status, 'done');
 });
 
-test('a direct call is refused while a job runs, and while another direct call holds the tab', async () => {
+test('a direct call is refused while a job runs; several direct calls may hold the tab and a job waits for all', async () => {
   let finish;
   const q = new JobQueue(() => new Promise((r) => (finish = () => r([]))));
   const job = q.add(params);
@@ -30,23 +30,28 @@ test('a direct call is refused while a job runs, and while another direct call h
   assert.throws(() => q.hold('busy'), /busy/);
   finish();
   for (let i = 0; i < 50 && job.status !== 'done'; i++) await tick();
-  const release = q.hold('busy');
-  assert.throws(() => q.hold('busy'), /busy/);
-  release();
-  release(); // a second release is harmless
-  q.hold('busy')();
+  // Two direct calls may hold the tab together (they take turns in LocalCore); a job waits for both.
+  const r1 = q.hold('busy');
+  const r2 = q.hold('busy');
+  const next = q.add(params);
+  await tick(1300);
+  assert.equal(next.status, 'queued');
+  r1();
+  r1(); // a second release is harmless
+  await tick(1300);
+  assert.equal(next.status, 'queued');
+  r2();
+  for (let i = 0; i < 50 && next.status !== 'running'; i++) await tick();
+  assert.equal(next.status, 'running');
+  finish();
 });
 
-test('an agent batch that drew nothing is retried once, other failures are not', async () => {
+test('a failed job is never re-queued automatically', async () => {
   let calls = 0;
   const q = new JobQueue(async () => { calls++; throw new Error("Flow's agent could not run this batch: it drew nothing. Nothing was made one by one instead."); });
   const job = q.add({ ...params, retries: 1 });
   for (let i = 0; i < 100 && job.status !== 'failed'; i++) await tick();
+  await tick(200);
   assert.equal(job.status, 'failed');
-  assert.equal(calls, 2);
-  let other = 0;
-  const q2 = new JobQueue(async () => { other++; throw new Error('Timed out after 720s waiting for Flow to finish.'); });
-  const job2 = q2.add({ ...params, retries: 1 });
-  for (let i = 0; i < 100 && job2.status !== 'failed'; i++) await tick();
-  assert.equal(other, 1);
+  assert.equal(calls, 1);
 });

@@ -94,9 +94,10 @@ export class JobQueue {
     return this.list().some((j) => j.status === "running");
   }
 
-  // Takes the Flow tab for a direct call; returns the release. Refuses while a job runs or another direct call holds it.
+  // Takes the Flow tab for a direct call; returns the release. Refuses only while a job runs: several direct calls may
+  // hold it at once (LocalCore makes them take turns), and the next job waits until every one has let go.
   hold(busyMessage: string): () => void {
-    if (this.busy || this.holds) throw new Error(busyMessage);
+    if (this.busy) throw new Error(busyMessage);
     this.holds++;
     let released = false;
     return () => {
@@ -166,11 +167,12 @@ export class JobQueue {
           job.error = undefined;
         } catch (err) {
           job.error = err instanceof Error ? err.message : String(err);
-          // Failed tiles are already retried inside Flow (its own Retry button); only an agent that produced nothing
-          // is re-queued here. Timeouts are never retried automatically: they may still have spent credits.
-          // (Agent batches are images, 0 credits. The text is runAgentBatch's since 2026-11; the old wording matched nothing.)
-          const retryable = /agent could not run this batch: it drew nothing/i.test(job.error);
-          job.status = retryable && job.attempts <= (job.params.retries ?? 1) ? "queued" : "failed";
+          // Nothing is re-queued automatically: failed tiles are already retried inside Flow (its own Retry button),
+          // timeouts may still have spent credits, and an agent that drew nothing says why, which a silent second run
+          // would only delay (the user's rule: a failed step stops and says so). flow_retry re-runs on request.
+          // (An auto-retry for "agent finished without creating" stayed here after that message was gone; removed
+          // 2026-12-12.)
+          job.status = "failed";
         }
         job.finishedAt = new Date().toISOString();
         this.lastFinished = Date.now();

@@ -503,11 +503,16 @@ export const VOICES = [
 const BUSY = "A generation is running in the Flow tab. Wait for it to finish (flow_wait), then retry.";
 
 export class LocalCore implements Core {
-  // Runs a direct call that drives the Flow tab while holding it, so a queued job cannot start underneath it.
+  // Runs a direct call that drives the Flow tab while holding it, so a queued job cannot start underneath it. Direct
+  // calls take turns (Studio can list clips for two tabs at once): the tab is held from the moment a call arrives, so
+  // no job slips in while it waits for the one before it.
+  private flowTurn: Promise<unknown> = Promise.resolve();
   private async withFlow<T>(fn: () => Promise<T>): Promise<T> {
     const release = this.queue.hold(BUSY);
+    const turn = this.flowTurn.catch(() => undefined).then(fn);
+    this.flowTurn = turn;
     try {
-      return await fn();
+      return await turn;
     } finally {
       release();
     }
