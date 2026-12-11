@@ -10,12 +10,9 @@ export const PLAYBOOK = {
     "No call blocks for more than about 45 s. A reply with still_working and a task_id means Flow is still busy with it: pass the task_id to flow_wait, and never repeat the call.",
   ],
   models: {
-    "Omni 1.2 Flash": "Newest Omni (Nov 2026) and the only model with clips over 10 s: any whole-second duration from 3 to 15. 720p: 3 credits a second up to 10 s (24 at 8s, 30 at 10s), 6 a second beyond (36 at 11s, 60 at 15s). 360p costs a third (8 at 8s, 20 at 15s). Twice Omni 1.1 Flash's price at the same length.",
-    "Omni 1.1 Flash": "Leaving Flow on 7 Dec 2026 (moved from 5 Dec; Flow's menu, 2026-12-07). 7 credits at 4s, 12 at 8s, 15 at 10s (720p). Duration 4/6/8/10 only, 360p/720p. The cheapest Omni until then.",
+    "Omni 1.2 Flash": "Flow's default video model since 2026-11-21: better character and scene consistency, fewer jump cuts. Any length from 3 to 15 s. 720p costs 3 credits a second up to 10 s, then 6 a second (4 s = 12, 8 s = 24, 10 s = 30, 15 s = 60); 360p costs a third of that (10 s = 10, 15 s = 20). Size each clip to its words: past 10 s every second costs double. The default max_credits of 100 covers any single clip (15 s at 720p is 60); 360p suits drafts.",
     "Veo 3.1 - Lite": "10 credits, fixed 8s.",
-    "Veo 3.1 - Fast": "20 credits, fixed 8s. Leaving Flow on 7 Dec 2026 (moved from 5 Dec; Flow's menu, 2026-12-07).",
-    "Veo 3.1 - Quality": "100 credits, fixed 8s. Fits the default max_credits (100) at one variant; more variants need max_credits raised explicitly. Leaving Flow on 7 Dec 2026 (moved from 5 Dec; Flow's menu, 2026-12-07).",
-    "Nano Banana (newest, 2.1 today)": "Images, 0 credits; picked automatically for images. Use it to make keyframes and product stills before spending on video. Pro and 2 Lite are also 0 credits, when named.",
+    "Nano Banana (newest, 3 since 2026-12-08)": "Images, 0 credits; picked automatically for images, drawn at 2k. Use it to make keyframes and product stills before spending on video. 2.1 and 2 Lite are also 0 credits, when named. Nano Banana Pro is no longer offered (gone from Flow's image menu by 2026-12-11).",
   },
   prompt_order: "subject and action -> shot size and camera move -> location -> visual style -> lighting -> sound/dialogue",
   prompt_rules: [
@@ -26,6 +23,7 @@ export const PLAYBOOK = {
     "Put every spoken line INSIDE the second-by-second timeline, at the moment it is said, and spell out its order against the actions ('0.0-1.2 s: she says \"Watch this.\" with her hands still; 1.2-2.5 s: only after saying it, she taps the lamp'). A separate DIALOGUE block lets the model choose the order, and it did: she tapped the lamp first, then said \"Watch this.\"",
     "Decide how clips join before writing them: continue from the previous clip's last frame (one continuous take: she must move into each new position on screen) or a deliberate jump cut to a new setup. Say which to the user; an unexplained new position looks like a mistake.",
     "For 9:16 social video set aspect_ratio on every scene.",
+    "Images come in 14 shapes: 16:9, 9:16, 4:3, 3:4 and 1:1 on every image model, plus 21:9, 3:2, 2:3, 5:4, 4:5, 4:1, 1:4, 8:1 and 1:8 on Nano Banana 3 (the default) and 2.1. Video stays 16:9 or 9:16, so make stills for a clip in the clip's shape.",
     "Give every clip ONE specific action with a beginning and an end (a switch clicked off, one leap, one decisive pull), with the character's face in frame. A continuous activity ('working a knot', 'wandering') makes the model loop aimless fidgeting for the whole clip.",
     "A sip through a CLEAR straw comes back with the straw empty: the model never moves liquid up it, and viewers notice. Give the drink an opaque straw (a matte paper or solid-coloured straw) so nothing has to be seen rising, or have the person drink from the rim. State it in the prompt AND the still, and look at the straw frame by frame before showing the clip.",
     "Never have a product turned end over end or upside down and back (a bottle, can, phone, tube). Halfway through the turn the model loses which end is which and the cap jumps to the other end: a KOVA bottle flipped for a leak test came back with its lid on the wrong side. Keep the product's orientation fixed ('the lid stays at the top in every frame') and show the claim another way.",
@@ -53,5 +51,6 @@ export const PLAYBOOK = {
     "chain_previous: true starts a scene on the last frame of the scene before it, giving one continuous take across clips.",
     "first_frame + last_frame makes Flow animate between two stills; generate both stills as free images first for controlled transitions.",
     "reference_images (max 3) keep a product or person consistent without fixing the first frame.",
+    "flow_extend lengthens a clip in place with Flow's own Extend: 3 to 10 s at a time, seamless, into the same clip, so call it again on the same title for a longer single shot (generate a 10 s first segment, then extend it 10 s at a time). Write each extension as what happens next: 'Continue the scene seamlessly for 10 seconds. <who does what, spoken lines in quotes at their moment>. Keep the same style, character design and lighting.' The tool adds the opening and the keep-the-same line if missing. One clear beat per extension, and say what the camera does.",
   ],
 };
