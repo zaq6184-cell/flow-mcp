@@ -534,7 +534,8 @@ async function applySettings(page: Page, job: Job): Promise<number> {
   await pause(page, 600);
   // The quote is "<N> credits". Low balances add an "Add AI credits" banner link that the old /credits?$/ also matched.
   const costText = await page.getByRole("link", { name: /^\d[\d,]*\s+credits?$/ }).first().innerText();
-  const cost = Number(costText.match(/\d+/)?.[0] ?? NaN);
+  // "1,200 credits" is 1200: drop every non-digit, as readCredits does (the first digit run alone read 1).
+  const cost = Number(costText.replace(/[^\d]/g, "") || NaN);
   await closeSettings(page);
   if (Number.isNaN(cost)) throw new Error(`Could not read the credit cost from Flow ("${costText}").`);
   return cost;
@@ -588,9 +589,12 @@ async function uploadAsset(page: Page, job: Job, file: string, label: string): P
   stageCopy(file, staged);
   await scrollToTop(page);
   await page.getByRole("button", { name: "Add media menu" }).click();
-  const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
-  await page.getByRole("menuitem", { name: "Upload", exact: true }).click();
-  await (await chooser).setFiles(staged);
+  // Awaited together: a chooser wait left pending while the click hangs rejected with no handler and ended the process.
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser", { timeout: 10_000 }),
+    page.getByRole("menuitem", { name: "Upload", exact: true }).click({ timeout: 10_000 }),
+  ]);
+  await chooser.setFiles(staged);
   await waitForUpload(page, name, 90_000);
   return name;
 }
@@ -1154,6 +1158,9 @@ export async function downloadCollection(name: string, dir: string): Promise<str
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
+  // openCollection makes the collection when it is missing (right for a batch, wrong for a download by name).
+  await ensureProjectGrid(page);
+  if (!(await collectionEntry(page, name).count().catch(() => 0))) throw new Error(`Flow has no collection named "${name}" in this project. Nothing was downloaded.`);
   await openCollection(page, name);
   await page.goto(inEnglish(page.url()), { waitUntil: "domcontentloaded" });
   await pause(page, 3000);
@@ -1795,9 +1802,11 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{ 
     await page.getByRole("button", { name: "Add media", exact: true }).click();
   } else {
     if (!existsSync(image)) throw new Error(`File not found: ${image}`);
-    const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
-    await page.getByRole("button", { name: "Upload", exact: true }).click();
-    await (await chooser).setFiles(image);
+    const [chooser] = await Promise.all([
+      page.waitForEvent("filechooser", { timeout: 10_000 }),
+      page.getByRole("button", { name: "Upload", exact: true }).click({ timeout: 10_000 }),
+    ]);
+    await chooser.setFiles(image);
   }
   await page.waitForURL(/\/character\/[0-9a-f-]{36}/, { timeout: 90_000 });
   const url = page.url();
@@ -1985,7 +1994,7 @@ export async function runExtend(job: Job): Promise<string[]> {
   for (let i = 0; i < seconds - min; i++) await page.keyboard.press("ArrowRight");
   await pause(page, 500);
   const quote = await page.getByRole("link", { name: /^\d[\d,]*\s+credits?$/ }).first().innerText();
-  const cost = Number(quote.match(/\d+/)?.[0] ?? NaN);
+  const cost = Number(quote.replace(/[^\d]/g, "") || NaN);
   const landed = Number(await slider.inputValue());
   await closePopover();
   await pause(page, 400);
@@ -2023,9 +2032,13 @@ export async function runExtend(job: Job): Promise<string[]> {
     else if (seen) break;
     else if (Date.now() > deadline - EDIT_TIMEOUT_MS + 20_000) {
       const failure = text.split("\n").find((l) => FAILURE_TEXT.test(l));
+      await leave();
       throw new Error(`Flow did not start the extension${failure ? `: ${failure.slice(0, 300)}` : "."} Check the clip in Flow before trying again.`);
     }
-    if (Date.now() > deadline) throw new Error("Timed out waiting for Flow to finish the extension. Check the clip in Flow before trying again: it may still finish and be charged.");
+    if (Date.now() > deadline) {
+      await leave();
+      throw new Error("Timed out waiting for Flow to finish the extension. Check the clip in Flow before trying again: it may still finish and be charged.");
+    }
   }
   job.progress = undefined;
   const after = await total();
@@ -2248,6 +2261,9 @@ async function agentRound(
   const base = Number(s.file_stem.match(/\d+/)?.[0] ?? 1);
   const numberOf = (i: number) => s.agent_numbers?.[i] ?? base + i;
   await ensureProjectGrid(page);
+  // Rounds follow page reloads (downloads, the grid): make sure the script goes to the agent, never to a plain
+  // composer left in Video mode with no quote check. Returns at once when Agent mode is still on.
+  await setAgentMode(page, true);
   const seenBefore = await scanGrid(page);
   // Ids are unique per generation; titles are not (the agent reuses wording), so only id-less tiles fall back to a name.
   const before = new Set<string>(seenBefore.map((a) => a.id).filter((v): v is string => Boolean(v)));
@@ -2508,13 +2524,19 @@ export async function runContinue(job: Job): Promise<string[]> {
         ` ${s.prompt}`,
     );
     const before = await mediaIds(page);
+    const linesBefore = new Set((await page.locator("body").innerText().catch(() => "")).split("\n").map((l) => l.trim()));
     job.progress = "generating";
     await page.getByRole("button", { name: "Start generation" }).click();
 
     // The agent sometimes still stops to ask which tool to use. Nobody is watching an unattended run, so answer it.
     for (let i = 0; i < 12; i++) {
       await pause(page, 5000);
-      const asking = await page.evaluate(() => /Would you like to|which you prefer|I2V|R2V/i.test(document.body.innerText));
+      // Our own prompt names I2V/R2V and shows in the agent's thread, so only lines that are new since Start, and are
+      // not that prompt, can be the agent asking. (Matching the whole page answered a question nobody asked.)
+      const asking = (await page.locator("body").innerText().catch(() => ""))
+        .split("\n")
+        .map((l) => l.trim())
+        .some((l) => l && !linesBefore.has(l) && !/^Use (I2V|R2V)/.test(l) && !(s.prompt.trim().length >= 10 && l.includes(s.prompt.trim().slice(0, 40))) && /Would you like to|which you prefer|I2V|R2V/i.test(l));
       const working = await page.evaluate(() => /\d{1,3}%/.test(document.body.innerText));
       if (working) break;
       if (!asking) continue;
@@ -2603,7 +2625,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
         if (todo.length > AGENT_CHUNK) step(job, `asking the agent for scenes ${numberOf(chunk[0])}-${numberOf(chunk[chunk.length - 1])}`);
         const out = await agentRound(page, job, scenes, chunk, round > 0, files, done);
         agentTimedOut ||= out.timedOut;
-        failedTiles = out.failedTiles;
+        failedTiles += out.failedTiles;
         downloadErrors.push(...out.downloadErrors);
         unmatchedTiles += out.unmatched;
         if (!out.produced) {

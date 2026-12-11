@@ -68,6 +68,10 @@ export class JobQueue {
   private jobs = new Map<string, Job>();
   private working = false;
   private lastFinished = 0;
+  // Direct calls (characters, downloads, the asset list, trash, a new project) drive the same Flow tab outside the
+  // queue. While one holds the tab, the next job waits: otherwise a job's applySettings could switch the composer
+  // between another generation's quote and its Start click, and Start would fire at settings nobody checked.
+  private holds = 0;
   pausedReason: string | null = null;
 
   constructor(private runner: JobRunner) {}
@@ -88,6 +92,19 @@ export class JobQueue {
 
   get busy(): boolean {
     return this.list().some((j) => j.status === "running");
+  }
+
+  // Takes the Flow tab for a direct call; returns the release. Refuses while a job runs or another direct call holds it.
+  hold(busyMessage: string): () => void {
+    if (this.busy || this.holds) throw new Error(busyMessage);
+    this.holds++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.holds--;
+      void this.work();
+    };
   }
 
   get(id: string): Job | undefined {
@@ -135,6 +152,11 @@ export class JobQueue {
             this.pausedReason = null;
           }
         }
+        if (this.holds) {
+          this.pausedReason = "waiting for another Flow action to finish";
+          while (this.holds) await new Promise((r) => setTimeout(r, 1000));
+          this.pausedReason = null;
+        }
         if (job.status !== "queued") continue;
         job.status = "running";
         job.attempts++;
@@ -146,7 +168,8 @@ export class JobQueue {
           job.error = err instanceof Error ? err.message : String(err);
           // Failed tiles are already retried inside Flow (its own Retry button); only an agent that produced nothing
           // is re-queued here. Timeouts are never retried automatically: they may still have spent credits.
-          const retryable = /agent finished without creating/i.test(job.error);
+          // (Agent batches are images, 0 credits. The text is runAgentBatch's since 2026-11; the old wording matched nothing.)
+          const retryable = /agent could not run this batch: it drew nothing/i.test(job.error);
           job.status = retryable && job.attempts <= (job.params.retries ?? 1) ? "queued" : "failed";
         }
         job.finishedAt = new Date().toISOString();

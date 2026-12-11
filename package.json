@@ -4,7 +4,7 @@
   "description": "Local MCP server that drives Google Flow in a dedicated Chrome profile",
   "main": "index.js",
   "scripts": {
-    "test": "npm run build && node --experimental-test-module-mocks --test scripts/edit-recovery.test.mjs",
+    "test": "npm run build && node --experimental-test-module-mocks --test scripts/edit-recovery.test.mjs scripts/queue-hold.test.mjs",
     "build": "tsc",
     "start": "node dist/index.js",
     "login": "node dist/login.js",

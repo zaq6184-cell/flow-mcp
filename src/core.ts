@@ -503,12 +503,23 @@ export const VOICES = [
 const BUSY = "A generation is running in the Flow tab. Wait for it to finish (flow_wait), then retry.";
 
 export class LocalCore implements Core {
+  // Runs a direct call that drives the Flow tab while holding it, so a queued job cannot start underneath it.
+  private async withFlow<T>(fn: () => Promise<T>): Promise<T> {
+    const release = this.queue.hold(BUSY);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
   private queue: JobQueue = new JobQueue(async (job) => {
     const { chain_from, reference_from } = job.params;
     if (reference_from) {
       const still = this.queue.get(reference_from)?.files.find((f) => /\.(jpe?g|png|webp)$/i.test(f));
       if (!still) throw new Error(`reference_previous: the previous scene (${reference_from}) produced no image.`);
-      job.params.reference_images = [still, ...(job.params.reference_images ?? [])].slice(0, 3);
+      // The runner keeps its params across flow_retry, so the still may already be first: never add it twice.
+      job.params.reference_images = [still, ...(job.params.reference_images ?? []).filter((r) => r !== still)].slice(0, 3);
     }
     // A clip given as the first frame means "carry on from where it ends", so a clip made in an earlier call can be
     // continued after the user has looked at it.
@@ -653,13 +664,12 @@ export class LocalCore implements Core {
   }
 
   async assets({ kind }: Args<"assets">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listAssets()).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
+    return (await this.withFlow(() => listAssets())).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
   }
 
   async download({ project, assets, quality, collection }: Args<"download">) {
-    if (this.queue.busy) throw new Error(BUSY);
     if (!assets.length && !collection) throw new Error("Name the assets to download, or a collection.");
+    return this.withFlow(async () => {
     const dir = projectDir(project);
     mkdirSync(dir, { recursive: true });
     const files: string[] = collection ? await downloadCollection(collection, dir) : [];
@@ -674,6 +684,7 @@ export class LocalCore implements Core {
       }
     }
     return { dir, files };
+    });
   }
 
   async assemble({ project, voice_lines, ...rest }: Args<"assemble">) {
@@ -767,7 +778,8 @@ export class LocalCore implements Core {
     // while Flow carries on and charges for it. Re-running then spends twice, which is exactly what happened on
     // 2026-09-20. Flow's own grid is the only honest record, so ask it before starting another paid generation.
     if (!force) {
-      const recent = (await listAssets()).slice(0, 6).filter((a) => a.kind === "video");
+      // Reading the grid leaves whatever page Flow is on (an extension's editor included), so never while a job runs.
+      const recent = (await this.withFlow(() => listAssets())).slice(0, 6).filter((a) => a.kind === "video");
       const source = from_asset.toLowerCase();
       const echo = recent.find((a) => {
         const n = a.name.toLowerCase();
@@ -808,20 +820,17 @@ export class LocalCore implements Core {
   }
 
   async trash({ name }: Args<"trash">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return trashAsset(name);
+    return this.withFlow(() => trashAsset(name));
   }
 
   async new_project({ title }: Args<"new_project">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const made = await createProject(title);
+    const made = await this.withFlow(() => createProject(title));
     return { ...made, note: "The Flow window now has this empty project open; every generation goes into it. Characters belong to a project, so make them again here." };
   }
 
   async character(a: Args<"character">) {
-    if (this.queue.busy) throw new Error(BUSY);
     if (!a.image && !a.describe) throw new Error("Pass either `describe` (Flow draws the portrait) or `image`.");
-    const made = await createCharacter(a);
+    const made = await this.withFlow(() => createCharacter(a));
     // Every scene quotes the saved description in its character lock, so a character made from a picture must not
     // inherit an older description saved under the same name: it described someone else (a "Maya" with a ponytail and
     // a mustard sweater, when the new picture showed loose hair and a grey tee).
@@ -832,8 +841,7 @@ export class LocalCore implements Core {
   }
 
   async character_edit({ name, change, look }: Args<"character_edit">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const out = await editCharacter(name, change);
+    const out = await this.withFlow(() => editCharacter(name, change));
     // Every scene that references the character quotes this description in its character lock, so it has to describe
     // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
     if (look) rememberCharacter(name, look);
@@ -842,8 +850,7 @@ export class LocalCore implements Core {
   }
 
   async characters() {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listCharacters()).map((name) => ({ name, use_as: `asset:${name}` }));
+    return (await this.withFlow(() => listCharacters())).map((name) => ({ name, use_as: `asset:${name}` }));
   }
 
   // Panel only: deliberately NOT registered as an MCP tool, so a key typed into Flow Studio never reaches Claude.

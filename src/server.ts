@@ -44,18 +44,26 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 const inside = (file: string, dir: string) => resolve(file).startsWith(resolve(dir) + sep);
 
 function sendMedia(req: IncomingMessage, res: ServerResponse, file: string) {
-  if (!(inside(file, OUTPUT_ROOT) || inside(file, UPLOAD_DIR) || inside(file, CAPTIONS_DIR)) || !existsSync(file)) return json(res, 404, { error: "Not found." });
+  if (!(inside(file, OUTPUT_ROOT) || inside(file, UPLOAD_DIR) || inside(file, CAPTIONS_DIR)) || !existsSync(file) || !statSync(file).isFile()) return json(res, 404, { error: "Not found." });
   const { size } = statSync(file);
+  // A read error after the headers went out (the file deleted or re-rendered mid-stream) must end this response, not
+  // the process: an unhandled stream error used to take the owner, and its whole queue, down with it.
+  const stream = (opts?: { start: number; end: number }) => createReadStream(file, opts).on("error", () => res.destroy());
   const type = MIME[extname(file).toLowerCase()] ?? "application/octet-stream";
   const range = req.headers.range?.match(/bytes=(\d*)-(\d*)/);
   if (range) {
     const start = range[1] ? Number(range[1]) : 0;
     const end = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+    // A player seeking past the end of a clip that was re-rendered shorter asks for a range that no longer exists.
+    if (start > end || start >= size) {
+      res.writeHead(416, { "content-range": `bytes */${size}` });
+      return res.end();
+    }
     res.writeHead(206, { "content-type": type, "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
-    return createReadStream(file, { start, end }).pipe(res);
+    return stream({ start, end }).pipe(res);
   }
   res.writeHead(200, { "content-type": type, "accept-ranges": "bytes", "content-length": size });
-  createReadStream(file).pipe(res);
+  stream().pipe(res);
 }
 
 export type ServerRole = "owner" | "client" | "none";
@@ -93,7 +101,7 @@ export async function startServer(core: Core): Promise<ServerRole> {
       }
 
       const method = url.pathname.match(/^\/api\/(\w+)$/)?.[1] as keyof Core | undefined;
-      if (req.method === "POST" && method && typeof core[method] === "function") {
+      if (req.method === "POST" && method && Object.hasOwn(shapes, method) && typeof core[method] === "function") {
         const raw = (await readBody(req, 1024 * 1024)).toString() || "{}";
         const shape = (shapes as Record<string, z.ZodRawShape>)[method];
         const args = shape ? z.object(shape).parse(JSON.parse(raw)) : undefined;
@@ -102,6 +110,8 @@ export async function startServer(core: Core): Promise<ServerRole> {
       json(res, 404, { error: "Not found." });
     } catch (err) {
       const message = err instanceof z.ZodError ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") : err instanceof Error ? err.message : String(err);
+      // Headers already sent (a media stream had started): answering again would throw ERR_HTTP_HEADERS_SENT.
+      if (res.headersSent) return void res.destroy();
       json(res, 400, { error: message });
     }
   });
